@@ -1,0 +1,698 @@
+diff --git a/src/steamcompmgr.cpp b/src/steamcompmgr.cpp
+index f5b744b..829eee7 100644
+--- a/src/steamcompmgr.cpp
++++ b/src/steamcompmgr.cpp
+@@ -534,7 +534,7 @@ public:
+ 
+ 		gamescope::IBackendConnector *pConn = GetBackend()->GetCurrentConnector();
+ 		if ( pConn && pConn->GetHDRInfo().bSoftwareBacklight )
+-			hasRepaint = true;
++			{ droiddeck::repaint_sites::Mark(); hasRepaint = true; }
+ 	}
+ 
+ 	// Drop the fd instead of the base class abort.
+@@ -555,7 +555,7 @@ private:
+ 		close( m_nFD );
+ 		m_nFD = -1;
+ 		m_flFactor = 1.0f;
+-		hasRepaint = true;
++		{ droiddeck::repaint_sites::Mark(); hasRepaint = true; }
+ 	}
+ 
+ 	static long ReadInt( int nFD )
+@@ -1127,10 +1127,90 @@ bool			hasRepaintExternalOverlay = false;
+ 
+ bool			g_bUpdateForwardedVROverlays = false;
+ 
++namespace droiddeck::repaint_sites
++{
++	struct Site
++	{
++		std::atomic<uint64_t> ulKey{ 0 };
++		const char *pszFile = nullptr;
++		int nLine = 0;
++		std::atomic<bool> bPending{ false };
++		uint32_t uExtra = 0;
++	};
++	static Site s_Sites[ 128 ];
++	static bool s_bNewBase = false;
++	static uint32_t s_uPaints = 0, s_uExtra = 0, s_uForced = 0, s_uFading = 0;
++	static uint64_t s_ulLastLog = 0;
++
++	void Mark( int nLine, const char *pszFile )
++	{
++		const uint64_t ulKey = ( uint64_t( nLine ) << 48 ) | ( uint64_t( uintptr_t( pszFile ) ) & 0xffffffffffffull );
++		for ( Site &site : s_Sites )
++		{
++			uint64_t ulSite = site.ulKey.load( std::memory_order_acquire );
++			if ( !ulSite && site.ulKey.compare_exchange_strong( ulSite, ulKey ) )
++			{
++				site.pszFile = pszFile;
++				site.nLine = nLine;
++				ulSite = ulKey;
++			}
++			if ( ulSite == ulKey )
++			{
++				site.bPending.store( true, std::memory_order_release );
++				return;
++			}
++		}
++	}
++
++	static void NewBaseFrame()
++	{
++		s_bNewBase = true;
++	}
++
++	static void Painted( bool bForced, bool bFading )
++	{
++		const bool bNewBase = std::exchange( s_bNewBase, false );
++		s_uPaints++;
++		if ( !bNewBase )
++		{
++			s_uExtra++;
++			s_uForced += bForced;
++			s_uFading += bFading;
++		}
++		for ( Site &site : s_Sites )
++		{
++			if ( site.bPending.exchange( false, std::memory_order_acq_rel ) && !bNewBase )
++				site.uExtra++;
++		}
++
++		const uint64_t ulNow = get_time_in_nanos();
++		if ( !s_ulLastLog )
++			s_ulLastLog = ulNow;
++		if ( ulNow - s_ulLastLog < 10'000'000'000ul )
++			return;
++
++		std::string sSites;
++		for ( Site &site : s_Sites )
++		{
++			if ( !site.uExtra )
++				continue;
++			const char *pszBase = site.pszFile ? strrchr( site.pszFile, '/' ) : nullptr;
++			char szSite[ 96 ];
++			snprintf( szSite, sizeof( szSite ), " %s:%d=%u", pszBase ? pszBase + 1 : ( site.pszFile ? site.pszFile : "?" ), site.nLine, site.uExtra );
++			sSites += szSite;
++			site.uExtra = 0;
++		}
++		xwm_log.infof( "repaints, last 10 s: %u paints, %u without a new game frame (forced %u, fading %u), asked by:%s",
++			s_uPaints, s_uExtra, s_uForced, s_uFading, sSites.empty() ? " none" : sSites.c_str() );
++		s_uPaints = s_uExtra = s_uForced = s_uFading = 0;
++		s_ulLastLog = ulNow;
++	}
++}
++
+ static gamescope::ConCommand cc_debug_force_repaint( "debug_force_repaint", "Force a repaint",
+ []( std::span<std::string_view> args )
+ {
+-	hasRepaint = true;
++	{ droiddeck::repaint_sites::Mark(); hasRepaint = true; }
+ });
+ 
+ // The main loop dumps this on the steamcompmgr thread, which owns the
+@@ -1196,7 +1276,7 @@ static void ApplyPendingUpscaleSettings()
+ 		g_wantedUpscaleFilter = GamescopeUpscaleFilter( nFilter );
+ 
+ 	if ( nSharpness >= 0 || nFilter >= 0 )
+-		hasRepaint = true;
++		{ droiddeck::repaint_sites::Mark(); hasRepaint = true; }
+ }
+ 
+ unsigned long	damageSequence = 0;
+@@ -2103,7 +2183,7 @@ void MouseCursor::UpdatePosition()
+ 		m_y = root_y;
+ 		wlserver.ulLastMovedCursorTime = get_time_in_nanos();
+ 		wlserver.bCursorHidden = !wlserver.bCursorHasImage;
+-		hasRepaintNonBasePlane = true;
++		{ droiddeck::repaint_sites::Mark(); hasRepaintNonBasePlane = true; }
+ 	}
+ }
+ 
+@@ -2130,7 +2210,7 @@ void MouseCursor::checkSuspension()
+ 		if ( relative_mouse_forced() && wlserver.bCursorHidden )
+ 		{
+ 			wlserver.bCursorHidden = false;
+-			hasRepaintNonBasePlane = true;
++			{ droiddeck::repaint_sites::Mark(); hasRepaintNonBasePlane = true; }
+ 		}
+ 		if (!wlserver.bCursorHidden && suspended && !relative_mouse_forced()) {
+ 			wlserver.bCursorHidden = true;
+@@ -2152,7 +2232,7 @@ void MouseCursor::checkSuspension()
+ 
+ 			// We're hiding the cursor, force redraw if we were showing it
+ 			if (window && !m_imageEmpty ) {
+-				hasRepaintNonBasePlane = true;
++				{ droiddeck::repaint_sites::Mark(); hasRepaintNonBasePlane = true; }
+ 				nudge_steamcompmgr();
+ 			}
+ 		}
+@@ -5697,7 +5777,7 @@ determine_and_apply_focus( global_focus_t *pFocus )
+ 	// After the VR forwarder has had its say, since it clears both.
+ 	if ( pFocus->decorationWindows != previousLocalFocus.decorationWindows ||
+ 		 pFocus->overrideUnderlayWindows != previousLocalFocus.overrideUnderlayWindows )
+-		hasRepaintNonBasePlane = true;
++		{ droiddeck::repaint_sites::Mark(); hasRepaintNonBasePlane = true; }
+ 
+ 	// Pick cursor from our input focus window
+ 
+@@ -7370,11 +7450,11 @@ handle_property_notify(xwayland_ctx_t *ctx, XPropertyEvent *ev)
+ 
+ 				if ( gameFocused && ( w == ctx->focus.overlayWindow || w == ctx->focus.notificationWindow ) )
+ 				{
+-					hasRepaintNonBasePlane = true;
++					{ droiddeck::repaint_sites::Mark(); hasRepaintNonBasePlane = true; }
+ 				}
+ 				if ( w->isExternalOverlay )
+ 				{
+-					hasRepaint = true;
++					{ droiddeck::repaint_sites::Mark(); hasRepaint = true; }
+ 				}
+ 			}
+ 
+@@ -7452,7 +7532,7 @@ handle_property_notify(xwayland_ctx_t *ctx, XPropertyEvent *ev)
+ 			w->oulTargetVROverlay = get_u64_prop(ctx, w->xwayland().id, ctx->atoms.steamGamescopeVROverlayTarget);
+ 			w->pForwarderPlane = nullptr;
+ 			MakeFocusDirty();
+-			hasRepaint = true;
++			{ droiddeck::repaint_sites::Mark(); hasRepaint = true; }
+ 			g_bUpdateForwardedVROverlays = true;
+ 			w->bNeedsForwarding = true;
+ 		}
+@@ -7589,7 +7669,7 @@ handle_property_notify(xwayland_ctx_t *ctx, XPropertyEvent *ev)
+ 			global_focus_t *pFocus = &iter.second;
+ 			if (pFocus->focusWindow)
+ 			{
+-				hasRepaint = true;
++				{ droiddeck::repaint_sites::Mark(); hasRepaint = true; }
+ 			}
+ 		}
+ 
+@@ -7606,7 +7686,7 @@ handle_property_notify(xwayland_ctx_t *ctx, XPropertyEvent *ev)
+ 			global_focus_t *pFocus = &iter.second;
+ 			if (pFocus->focusWindow)
+ 			{
+-				hasRepaint = true;
++				{ droiddeck::repaint_sites::Mark(); hasRepaint = true; }
+ 			}
+ 		}
+ 
+@@ -7706,13 +7786,13 @@ handle_property_notify(xwayland_ctx_t *ctx, XPropertyEvent *ev)
+ 			g_wantedUpscaleFilter = GamescopeUpscaleFilter::NIS;
+ 			break;
+ 		}
+-		hasRepaint = true;
++		{ droiddeck::repaint_sites::Mark(); hasRepaint = true; }
+ 	}
+ 	if ( ev->atom == ctx->atoms.gamescopeFSRSharpness || ev->atom == ctx->atoms.gamescopeSharpness )
+ 	{
+ 		g_upscaleFilterSharpness = (int)clamp( get_prop( ctx, ctx->root, ev->atom, 2 ), 0u, 20u );
+ 		if ( UpscaleFilterUsesSharpness( g_wantedUpscaleFilter ) )
+-			hasRepaint = true;
++			{ droiddeck::repaint_sites::Mark(); hasRepaint = true; }
+ 	}
+ 	if ( ev->atom == ctx->atoms.gamescopeXWaylandModeControl )
+ 	{
+@@ -7776,7 +7856,7 @@ handle_property_notify(xwayland_ctx_t *ctx, XPropertyEvent *ev)
+ 			g_BlurFadeStartTime = get_time_in_milliseconds();
+ 			g_BlurModeOld = g_BlurMode;
+ 			g_BlurMode = newBlur;
+-			hasRepaint = true;
++			{ droiddeck::repaint_sites::Mark(); hasRepaint = true; }
+ 		}
+ 	}
+ 	if ( ev->atom == ctx->atoms.gamescopeBlurRadius )
+@@ -7784,7 +7864,7 @@ handle_property_notify(xwayland_ctx_t *ctx, XPropertyEvent *ev)
+ 		unsigned int pixel = get_prop( ctx, ctx->root, ctx->atoms.gamescopeBlurRadius, 0 );
+ 		g_BlurRadius = (int)clamp((pixel / 2) + 1, 1u, kMaxBlurRadius - 1);
+ 		if ( g_BlurMode )
+-			hasRepaint = true;
++			{ droiddeck::repaint_sites::Mark(); hasRepaint = true; }
+ 	}
+ 	if ( ev->atom == ctx->atoms.gamescopeBlurFadeDuration )
+ 	{
+@@ -7793,13 +7873,13 @@ handle_property_notify(xwayland_ctx_t *ctx, XPropertyEvent *ev)
+ 	if ( ev->atom == ctx->atoms.gamescopeCompositeForce )
+ 	{
+ 		cv_composite_force = !!get_prop( ctx, ctx->root, ctx->atoms.gamescopeCompositeForce, 0 );
+-		hasRepaint = true;
++		{ droiddeck::repaint_sites::Mark(); hasRepaint = true; }
+ 	}
+ 	if ( ev->atom == ctx->atoms.gamescopeCompositeDebug )
+ 	{
+ 		cv_composite_debug = get_prop( ctx, ctx->root, ctx->atoms.gamescopeCompositeDebug, 0 );
+ 
+-		hasRepaint = true;
++		{ droiddeck::repaint_sites::Mark(); hasRepaint = true; }
+ 	}
+ 	if ( ev->atom == ctx->atoms.gamescopeAllowTearing )
+ 	{
+@@ -7834,7 +7914,7 @@ handle_property_notify(xwayland_ctx_t *ctx, XPropertyEvent *ev)
+ 		else if ( g_wantedUpscaleFilter != GamescopeUpscaleFilter( uScalingFilter ) )
+ 		{
+ 			g_wantedUpscaleFilter = GamescopeUpscaleFilter( uScalingFilter );
+-			hasRepaint = true;
++			{ droiddeck::repaint_sites::Mark(); hasRepaint = true; }
+ 		}
+ 	}
+ 	if ( ev->atom == ctx->atoms.gamescopeNewScalingScaler )
+@@ -7845,24 +7925,24 @@ handle_property_notify(xwayland_ctx_t *ctx, XPropertyEvent *ev)
+ 		else if ( g_wantedUpscaleScaler != GamescopeUpscaleScaler( uScalingScaler ) )
+ 		{
+ 			g_wantedUpscaleScaler = GamescopeUpscaleScaler( uScalingScaler );
+-			hasRepaint = true;
++			{ droiddeck::repaint_sites::Mark(); hasRepaint = true; }
+ 		}
+ 	}
+ 	if ( ev->atom == ctx->atoms.gamescopeDisplayHDREnabled )
+ 	{
+ 		cv_hdr_enabled = !!get_prop( ctx, ctx->root, ctx->atoms.gamescopeDisplayHDREnabled, 0 );
+-		hasRepaint = true;
++		{ droiddeck::repaint_sites::Mark(); hasRepaint = true; }
+ 	}
+ 	if ( ev->atom == ctx->atoms.gamescopeDebugForceHDR10Output )
+ 	{
+ 		g_bForceHDR10OutputDebug = !!get_prop( ctx, ctx->root, ctx->atoms.gamescopeDebugForceHDR10Output, 0 );
+-		hasRepaint = true;
++		{ droiddeck::repaint_sites::Mark(); hasRepaint = true; }
+ 	}
+ 	if ( ev->atom == ctx->atoms.gamescopeDebugForceHDRSupport )
+ 	{
+ 		g_bForceHDRSupportDebug = !!get_prop( ctx, ctx->root, ctx->atoms.gamescopeDebugForceHDRSupport, 0 );
+ 		GetBackend()->HackUpdatePatchedEdid();
+-		hasRepaint = true;
++		{ droiddeck::repaint_sites::Mark(); hasRepaint = true; }
+ 	}
+ 	if ( ev->atom == ctx->atoms.gamescopeDebugHDRHeatmap )
+ 	{
+@@ -7876,13 +7956,13 @@ handle_property_notify(xwayland_ctx_t *ctx, XPropertyEvent *ev)
+ 			cv_composite_debug |= CompositeDebugFlag::Heatmap_MSWCG;
+ 		if (heatmap == 3)
+ 			cv_composite_debug |= CompositeDebugFlag::Heatmap_Hard;
+-		hasRepaint = true;
++		{ droiddeck::repaint_sites::Mark(); hasRepaint = true; }
+ 	}
+ 
+ 	if ( ev->atom == ctx->atoms.gamescopeHDRTonemapOperator )
+ 	{
+ 		g_ColorMgmt.pending.hdrTonemapOperator = (ETonemapOperator) get_prop( ctx, ctx->root, ctx->atoms.gamescopeHDRTonemapOperator, 0 );
+-		hasRepaint = true;
++		{ droiddeck::repaint_sites::Mark(); hasRepaint = true; }
+ 	}
+ 
+ 	if ( ev->atom == ctx->atoms.gamescopeHDRTonemapDisplayMetadata )
+@@ -7897,7 +7977,7 @@ handle_property_notify(xwayland_ctx_t *ctx, XPropertyEvent *ev)
+ 		{
+ 			g_ColorMgmt.pending.hdrTonemapDisplayMetadata.reset();
+ 		}
+-		hasRepaint = true;
++		{ droiddeck::repaint_sites::Mark(); hasRepaint = true; }
+ 	}
+ 
+ 	if ( ev->atom == ctx->atoms.gamescopeHDRTonemapSourceMetadata )
+@@ -7912,19 +7992,19 @@ handle_property_notify(xwayland_ctx_t *ctx, XPropertyEvent *ev)
+ 		{
+ 			g_ColorMgmt.pending.hdrTonemapSourceMetadata.reset();
+ 		}
+-		hasRepaint = true;
++		{ droiddeck::repaint_sites::Mark(); hasRepaint = true; }
+ 	}
+ 
+ 	if ( ev->atom == ctx->atoms.gamescopeSDROnHDRContentBrightness )
+ 	{
+ 		uint32_t val = get_prop( ctx, ctx->root, ctx->atoms.gamescopeSDROnHDRContentBrightness, 0 );
+ 		if ( set_sdr_on_hdr_brightness( bit_cast<float>(val) ) )
+-			hasRepaint = true;
++			{ droiddeck::repaint_sites::Mark(); hasRepaint = true; }
+ 	}
+ 	if ( ev->atom == ctx->atoms.gamescopeHDRItmEnable )
+ 	{
+ 		g_bHDRItmEnable = !!get_prop( ctx, ctx->root, ctx->atoms.gamescopeHDRItmEnable, 0 );
+-		hasRepaint = true;
++		{ droiddeck::repaint_sites::Mark(); hasRepaint = true; }
+ 	}
+ 	if ( ev->atom == ctx->atoms.gamescopeHDRItmSDRNits )
+ 	{
+@@ -7933,7 +8013,7 @@ handle_property_notify(xwayland_ctx_t *ctx, XPropertyEvent *ev)
+ 			g_flHDRItmSdrNits = 100.f;
+ 		else if ( g_flHDRItmSdrNits > 1000.f)
+ 			g_flHDRItmSdrNits = 1000.f;
+-		hasRepaint = true;
++		{ droiddeck::repaint_sites::Mark(); hasRepaint = true; }
+ 	}
+ 	if ( ev->atom == ctx->atoms.gamescopeHDRItmTargetNits )
+ 	{
+@@ -7942,7 +8022,7 @@ handle_property_notify(xwayland_ctx_t *ctx, XPropertyEvent *ev)
+ 			g_flHDRItmTargetNits = 1000.f;
+ 		else if ( g_flHDRItmTargetNits > 10000.f)
+ 			g_flHDRItmTargetNits = 10000.f;
+-		hasRepaint = true;
++		{ droiddeck::repaint_sites::Mark(); hasRepaint = true; }
+ 	}
+ 	if ( ev->atom == ctx->atoms.gamescopeKeyboardLayout )
+ 	{
+@@ -7956,13 +8036,13 @@ handle_property_notify(xwayland_ctx_t *ctx, XPropertyEvent *ev)
+ 	{
+ 		std::string path = get_string_prop( ctx, ctx->root, ctx->atoms.gamescopeColorLookPQ );
+ 		if ( set_color_look_pq( path.c_str() ) )
+-			hasRepaint = true;
++			{ droiddeck::repaint_sites::Mark(); hasRepaint = true; }
+ 	}
+ 	if ( ev->atom == ctx->atoms.gamescopeColorLookG22 )
+ 	{
+ 		std::string path = get_string_prop( ctx, ctx->root, ctx->atoms.gamescopeColorLookG22 );
+ 		if ( set_color_look_g22( path.c_str() ) )
+-			hasRepaint = true;
++			{ droiddeck::repaint_sites::Mark(); hasRepaint = true; }
+ 	}
+ 	if ( ev->atom == ctx->atoms.gamescopeColorOutputVirtualWhite )
+ 	{
+@@ -7985,19 +8065,19 @@ handle_property_notify(xwayland_ctx_t *ctx, XPropertyEvent *ev)
+ 			g_ColorMgmt.pending.outputVirtualWhite.x = 0.f;
+ 			g_ColorMgmt.pending.outputVirtualWhite.y = 0.f;
+ 		}
+-		hasRepaint = true;
++		{ droiddeck::repaint_sites::Mark(); hasRepaint = true; }
+ 	}
+ 	if ( ev->atom == ctx->atoms.gamescopeHDRInputGain )
+ 	{
+ 		uint32_t val = get_prop( ctx, ctx->root, ctx->atoms.gamescopeHDRInputGain, 0 );
+ 		if ( set_hdr_input_gain( bit_cast<float>(val) ) )
+-			hasRepaint = true;
++			{ droiddeck::repaint_sites::Mark(); hasRepaint = true; }
+ 	}
+ 	if ( ev->atom == ctx->atoms.gamescopeSDRInputGain )
+ 	{
+ 		uint32_t val = get_prop( ctx, ctx->root, ctx->atoms.gamescopeSDRInputGain, 0 );
+ 		if ( set_sdr_input_gain( bit_cast<float>(val) ) )
+-			hasRepaint = true;
++			{ droiddeck::repaint_sites::Mark(); hasRepaint = true; }
+ 	}
+ 	if ( ev->atom == ctx->atoms.gamescopeRestoreFocusWindow )
+ 	{
+@@ -8021,19 +8101,19 @@ handle_property_notify(xwayland_ctx_t *ctx, XPropertyEvent *ev)
+ 	{
+ 		std::string path = get_string_prop( ctx, ctx->root, ctx->atoms.gamescopeColorLut3DOverride );
+ 		if ( set_color_3dlut_override( path.c_str() ) )
+-			hasRepaint = true;
++			{ droiddeck::repaint_sites::Mark(); hasRepaint = true; }
+ 	}
+ 	if ( ev->atom == ctx->atoms.gamescopeColorShaperLutOverride )
+ 	{
+ 		std::string path = get_string_prop( ctx, ctx->root, ctx->atoms.gamescopeColorShaperLutOverride );
+ 		if ( set_color_shaperlut_override( path.c_str() ) )
+-			hasRepaint = true;
++			{ droiddeck::repaint_sites::Mark(); hasRepaint = true; }
+ 	}
+ 	if ( ev->atom == ctx->atoms.gamescopeColorSDRGamutWideness )
+ 	{
+ 		uint32_t val = get_prop(ctx, ctx->root, ctx->atoms.gamescopeColorSDRGamutWideness, 0);
+ 		if ( set_color_sdr_gamut_wideness( bit_cast<float>(val) ) )
+-			hasRepaint = true;
++			{ droiddeck::repaint_sites::Mark(); hasRepaint = true; }
+ 	}
+ 	if ( ev->atom == ctx->atoms.gamescopeColorNightMode )
+ 	{
+@@ -8062,13 +8142,13 @@ handle_property_notify(xwayland_ctx_t *ctx, XPropertyEvent *ev)
+ 
+ 
+ 		if ( set_color_nightmode( nightmode ) )
+-			hasRepaint = true;
++			{ droiddeck::repaint_sites::Mark(); hasRepaint = true; }
+ 	}
+ 	if ( ev->atom == ctx->atoms.gamescopeColorManagementDisable )
+ 	{
+ 		uint32_t val = get_prop(ctx, ctx->root, ctx->atoms.gamescopeColorManagementDisable, 0);
+ 		if ( set_color_mgmt_enabled( !val ) )
+-			hasRepaint = true;
++			{ droiddeck::repaint_sites::Mark(); hasRepaint = true; }
+ 	}
+ 	if ( ev->atom == ctx->atoms.gamescopeColorSliderInUse )
+ 	{
+@@ -8085,7 +8165,7 @@ handle_property_notify(xwayland_ctx_t *ctx, XPropertyEvent *ev)
+ 	{
+ 		std::string path = get_string_prop( ctx, ctx->root, ctx->atoms.gamescopeColorMuraCorrectionImage[gamescope::GAMESCOPE_SCREEN_TYPE_INTERNAL] );
+ 		if ( set_mura_overlay( path.c_str() ) )
+-			hasRepaint = true;
++			{ droiddeck::repaint_sites::Mark(); hasRepaint = true; }
+ 	}
+ 	// TODO: Hook up gamescopeColorMuraScale for external.
+ 	if ( ev->atom == ctx->atoms.gamescopeColorMuraScale[gamescope::GAMESCOPE_SCREEN_TYPE_INTERNAL] )
+@@ -8093,7 +8173,7 @@ handle_property_notify(xwayland_ctx_t *ctx, XPropertyEvent *ev)
+ 		uint32_t val = get_prop(ctx, ctx->root, ctx->atoms.gamescopeColorMuraScale[gamescope::GAMESCOPE_SCREEN_TYPE_INTERNAL], 0);
+ 		float new_scale = bit_cast<float>(val);
+ 		if ( set_mura_scale( new_scale ) )
+-			hasRepaint = true;
++			{ droiddeck::repaint_sites::Mark(); hasRepaint = true; }
+ 	}
+ 	// TODO: Hook up gamescopeColorMuraCorrectionDisabled for external.
+ 	if ( ev->atom == ctx->atoms.gamescopeColorMuraCorrectionDisabled[gamescope::GAMESCOPE_SCREEN_TYPE_INTERNAL] )
+@@ -8101,7 +8181,7 @@ handle_property_notify(xwayland_ctx_t *ctx, XPropertyEvent *ev)
+ 		bool disabled = !!get_prop(ctx, ctx->root, ctx->atoms.gamescopeColorMuraCorrectionDisabled[gamescope::GAMESCOPE_SCREEN_TYPE_INTERNAL], 0);
+ 		if ( g_bMuraCompensationDisabled != disabled ) {
+ 			g_bMuraCompensationDisabled = disabled;
+-			hasRepaint = true;
++			{ droiddeck::repaint_sites::Mark(); hasRepaint = true; }
+ 		}
+ 	}
+ 	if (ev->atom == ctx->atoms.gamescopeCreateXWaylandServer)
+@@ -8449,12 +8529,12 @@ bool handle_done_commit( steamcompmgr_win_t *w, xwayland_ctx_t *ctx, uint64_t co
+ 				// If this is an overlay that we're presenting, repaint
+ 				if ( w == pFocus->overlayWindow && w->opacity != TRANSLUCENT )
+ 				{
+-					hasRepaintNonBasePlane = true;
++					{ droiddeck::repaint_sites::Mark(); hasRepaintNonBasePlane = true; }
+ 				}
+ 
+ 				if ( w == pFocus->notificationWindow && w->opacity != TRANSLUCENT )
+ 				{
+-					hasRepaintNonBasePlane = true;
++					{ droiddeck::repaint_sites::Mark(); hasRepaintNonBasePlane = true; }
+ 				}
+ 
+ 				// matt: the performance overlay in Steam will interfere with VRR if we let this repaint.
+@@ -8468,9 +8548,9 @@ bool handle_done_commit( steamcompmgr_win_t *w, xwayland_ctx_t *ctx, uint64_t co
+ 				     ( GetBackend()->GetCurrentConnector() && !GetBackend()->GetCurrentConnector()->IsVRRActive() ) )
+ 				{
+ 					if ( cv_external_overlay_hold_cycles > 0 )
+-						hasRepaintExternalOverlay = true;
++						{ droiddeck::repaint_sites::Mark(); hasRepaintExternalOverlay = true; }
+ 					else
+-						hasRepaintNonBasePlane = true;
++						{ droiddeck::repaint_sites::Mark(); hasRepaintNonBasePlane = true; }
+ 				}
+ 
+ 				// If this is the main plane, repaint
+@@ -8479,13 +8559,14 @@ bool handle_done_commit( steamcompmgr_win_t *w, xwayland_ctx_t *ctx, uint64_t co
+ 					if ( !cv_paint_debug_pause_base_plane )
+ 					{
+ 						pFocus->HeldCommits[ HELD_COMMIT_BASE ] = w->commit_queue[ j ];
++						droiddeck::repaint_sites::NewBaseFrame();
+ 						droiddeck::frame_trace::RecordWindow(
+ 							droiddeck::frame_trace::Event::BaseLatched,
+ 							droiddeck::frame_trace::Event::BaseLatchedCurrent,
+ 							droiddeck::frame_trace::Event::BaseLatchedOther,
+ 							pFocus == GetCurrentFocus() );
+ 					}
+-					hasRepaint = true;
++					{ droiddeck::repaint_sites::Mark(); hasRepaint = true; }
+ 
+ 					pFocus->pFocusWindowEngine = w->engineName;
+ 					pFocus->nFocusWindowPid = w->pid;
+@@ -8495,14 +8576,14 @@ bool handle_done_commit( steamcompmgr_win_t *w, xwayland_ctx_t *ctx, uint64_t co
+ 					 gamescope::Algorithm::Contains( pFocus->overrideUnderlayWindows, w ) ||
+ 					 gamescope::Algorithm::Contains( pFocus->decorationWindows, w ) )
+ 				{
+-					hasRepaintNonBasePlane = true;
++					{ droiddeck::repaint_sites::Mark(); hasRepaintNonBasePlane = true; }
+ 				}
+ 
+ 				if ( w->isSteamStreamingClientVideo && pFocus->focusWindow && pFocus->focusWindow->isSteamStreamingClient )
+ 				{
+ 					if ( !cv_paint_debug_pause_base_plane )
+ 						pFocus->HeldCommits[ HELD_COMMIT_BASE ] = w->commit_queue[ j ];
+-					hasRepaint = true;
++					{ droiddeck::repaint_sites::Mark(); hasRepaint = true; }
+ 				}
+ 			}
+ 
+@@ -8753,8 +8834,9 @@ void nudge_steamcompmgr( void )
+ 	g_SteamCompMgrWaiter.Nudge();
+ }
+ 
+-void force_repaint( void )
++void force_repaint( int nLine, const char *pszFile )
+ {
++	droiddeck::repaint_sites::Mark( nLine, pszFile );
+ 	g_bForceRepaint = true;
+ 	nudge_steamcompmgr();
+ }
+@@ -10817,7 +10899,7 @@ steamcompmgr_main(int argc, char **argv)
+ 				.pVirtualConnector = GetBackend()->UsesVirtualConnectors() ? GetBackend()->CreateVirtualConnector( k_unSingleOutputVirtualConnectorKey ) : nullptr,
+ 			};
+ 
+-			hasRepaint = true;
++			{ droiddeck::repaint_sites::Mark(); hasRepaint = true; }
+ 		}
+ 
+ #if 0
+@@ -10929,7 +11011,7 @@ steamcompmgr_main(int argc, char **argv)
+ 				if ( pFocus->IsDirty() )
+ 				{
+ 					determine_and_apply_focus( pFocus );
+-					hasRepaint = true;
++					{ droiddeck::repaint_sites::Mark(); hasRepaint = true; }
+ 				}
+ 			}
+ 		}
+@@ -10938,7 +11020,7 @@ steamcompmgr_main(int argc, char **argv)
+ 		// the output size.
+ 		if ( GetBackend()->PollState() )
+ 		{
+-			hasRepaint = true;
++			{ droiddeck::repaint_sites::Mark(); hasRepaint = true; }
+ 
+ 			update_mode_atoms(root_ctx, &flush_root);
+ 		}
+@@ -11223,7 +11305,7 @@ steamcompmgr_main(int argc, char **argv)
+ 			if ( pFocus->IsDirty() )
+ 			{
+ 				determine_and_apply_focus( pFocus );
+-				hasRepaint = true;
++				{ droiddeck::repaint_sites::Mark(); hasRepaint = true; }
+ 			}
+ 		}
+ 
+@@ -11237,7 +11319,7 @@ steamcompmgr_main(int argc, char **argv)
+ 		// If we're in the middle of a fade, then keep us
+ 		// as needing a repaint.
+ 		if ( is_any_focus_fading_out() )
+-			hasRepaint = true;
++			{ droiddeck::repaint_sites::Mark(); hasRepaint = true; }
+ 
+ 		bool bPainted = false;
+ 		bool bPaintedOutput = false;
+@@ -11247,7 +11329,7 @@ steamcompmgr_main(int argc, char **argv)
+ 		if ( !hasRepaintExternalOverlay )
+ 			nHeldExternalOverlayCycles = 0;
+ 		else if ( vblank && ++nHeldExternalOverlayCycles >= cv_external_overlay_hold_cycles )
+-			hasRepaintNonBasePlane = true;
++			{ droiddeck::repaint_sites::Mark(); hasRepaintNonBasePlane = true; }
+ 
+ 		static int nIgnoredOverlayRepaints = 0;
+ 
+@@ -11435,6 +11517,7 @@ steamcompmgr_main(int argc, char **argv)
+ 
+ 			if ( bShouldPaint )
+ 			{
++				droiddeck::repaint_sites::Painted( bForceRepaint, is_fading_out( pPaintFocus ) );
+ 				paint_all( pPaintFocus, eFlipType == FlipType::Async );
+ 
+ 				bPainted = true;
+diff --git a/src/steamcompmgr.hpp b/src/steamcompmgr.hpp
+index 9e0bb79..d442d73 100644
+--- a/src/steamcompmgr.hpp
++++ b/src/steamcompmgr.hpp
+@@ -143,7 +143,7 @@ extern uint64_t g_lastWinSeq;
+ 
+ void nudge_steamcompmgr( void );
+ void MakeFocusDirty();
+-void force_repaint( void );
++void force_repaint( int nLine = __builtin_LINE(), const char *pszFile = __builtin_FILE() );
+ 
+ // Per-connector stat snapshot for typed mangoapp streams.
+ struct MangoappSnapshot_t
+diff --git a/src/steamcompmgr_shared.hpp b/src/steamcompmgr_shared.hpp
+index 3c74d62..e6e0726 100644
+--- a/src/steamcompmgr_shared.hpp
++++ b/src/steamcompmgr_shared.hpp
+@@ -284,6 +284,12 @@ struct steamcompmgr_win_t {
+ 
+ extern std::atomic<bool> hasRepaint;
+ 
++// DroidDeck: remembers which line asked for a repaint, for the 10 s "repaints" log line.
++namespace droiddeck::repaint_sites
++{
++	void Mark( int nLine = __builtin_LINE(), const char *pszFile = __builtin_FILE() );
++}
++
+ namespace gamescope
+ {
+ 	struct GamescopeScreenshotInfo
+@@ -302,7 +308,7 @@ namespace gamescope
+ 		{
+ 			std::unique_lock lock{ m_ScreenshotInfoMutex };
+ 			m_ScreenshotInfo = std::move( info );
+-			hasRepaint = true;
++			{ droiddeck::repaint_sites::Mark(); hasRepaint = true; }
+ 		}
+ 
+ 		void TakeScreenshot( bool bAVIF )
+diff --git a/src/wlserver.cpp b/src/wlserver.cpp
+index 6a4f4da..06bfbac 100644
+--- a/src/wlserver.cpp
++++ b/src/wlserver.cpp
+@@ -1328,7 +1328,7 @@ static gamescope::ConCommand cc_set_look("set_look", "Set a look for a specific
+ 		g_ColorMgmtLooks[ EOTF_Gamma22 ] = LoadCubeLut( arg1.c_str(), bRaisesBlackLevelFloor );
+ 		cv_overlay_unmultiplied_alpha = bRaisesBlackLevelFloor;
+ 		g_ColorMgmt.pending.externalDirtyCtr++;
+-		hasRepaint = true;
++		{ droiddeck::repaint_sites::Mark(); hasRepaint = true; }
+ 	}
+ 	else if ( args.size() == 3 )
+ 	{
+@@ -1359,7 +1359,7 @@ static gamescope::ConCommand cc_set_look("set_look", "Set a look for a specific
+ 		}
+ 		cv_overlay_unmultiplied_alpha = bRaisesBlackLevelFloor;
+ 		g_ColorMgmt.pending.externalDirtyCtr++;
+-		hasRepaint = true;
++		{ droiddeck::repaint_sites::Mark(); hasRepaint = true; }
+ 	}
+ 	else
+ 	{
+@@ -1367,7 +1367,7 @@ static gamescope::ConCommand cc_set_look("set_look", "Set a look for a specific
+ 		g_ColorMgmtLooks[ EOTF_Gamma22 ] = nullptr;
+ 		g_ColorMgmtLooks[ EOTF_PQ ] = nullptr;
+ 		g_ColorMgmt.pending.externalDirtyCtr++;
+-		hasRepaint = true;
++		{ droiddeck::repaint_sites::Mark(); hasRepaint = true; }
+ 	}
+ });
+ 
+@@ -1416,7 +1416,7 @@ static void gamescope_control_set_look( struct wl_client *client, struct wl_reso
+ 	g_ColorMgmtLooks[ EOTF_Gamma22 ] = pG22LUT;
+ 	g_ColorMgmtLooks[ EOTF_PQ ] = pPQLUT;
+ 	g_ColorMgmt.pending.externalDirtyCtr++;
+-	hasRepaint = true;
++	{ droiddeck::repaint_sites::Mark(); hasRepaint = true; }
+ }
+ 
+ static void gamescope_control_unset_look( struct wl_client *client, struct wl_resource *resource )
+@@ -1425,7 +1425,7 @@ static void gamescope_control_unset_look( struct wl_client *client, struct wl_re
+ 	g_ColorMgmtLooks[ EOTF_Gamma22 ] = nullptr;
+ 	g_ColorMgmtLooks[ EOTF_PQ ] = nullptr;
+ 	g_ColorMgmt.pending.externalDirtyCtr++;
+-	hasRepaint = true;
++	{ droiddeck::repaint_sites::Mark(); hasRepaint = true; }
+ }
+ 
+ static void gamescope_control_handle_destroy( struct wl_client *client, struct wl_resource *resource )
+@@ -2864,7 +2864,7 @@ void wlserver_oncursorevent()
+ 
+ 	if ( !wlserver.bCursorHidden && wlserver.bCursorHasImage )
+ 	{
+-		hasRepaint = true;
++		{ droiddeck::repaint_sites::Mark(); hasRepaint = true; }
+ 	}
+ }
+ 
+@@ -3018,7 +3018,7 @@ void wlserver_mousehide()
+ 	if ( wlserver.bCursorHidden != true )
+ 	{
+ 		wlserver.bCursorHidden = true;
+-		hasRepaint = true;
++		{ droiddeck::repaint_sites::Mark(); hasRepaint = true; }
+ 	}
+ }
+ 
