@@ -196,9 +196,11 @@ private fun InstalledCard(s: FrontEndState, u: UpdatesState, me: AppUpdates.Inst
     else catalog.previewBuilds.getOrNull(AppUpdates.previewIndex(catalog, me))
         ?: catalog.preview?.takeIf { AppUpdates.isRunning(it, me) }
     val release = stable ?: preview
+    val personal = if (lab == null && me.pr == 0) AppUpdates.personalBase(catalog) else null
     val kind = when {
         lab != null -> stringResource(R.string.upd_kind_lab)
         me.pr > 0 -> stringResource(R.string.upd_kind_test)
+        personal != null -> stringResource(R.string.upd_kind_personal)
         stable != null -> stringResource(R.string.upd_stable)
         preview != null -> stringResource(R.string.upd_preview)
         else -> null
@@ -213,6 +215,7 @@ private fun InstalledCard(s: FrontEndState, u: UpdatesState, me: AppUpdates.Inst
         lab != null && basePr > 0 -> stringResource(R.string.upd_lab_on_pr, basePr)
         lab != null -> stringResource(R.string.upd_lab_on_version, me.version)
         me.pr > 0 -> catalog?.tests?.firstOrNull { it.pr == me.pr }?.title?.takeIf { it.isNotBlank() }?.let(::changeTitle)
+        personal != null -> personal.release?.title?.takeIf { it.isNotBlank() }?.let(::changeTitle)
         preview != null -> preview.title.takeIf { it.isNotBlank() }?.let(::changeTitle)
         stable != null -> stable.title.takeIf { it.isNotBlank() && !it.equals(title, ignoreCase = true) }
         else -> null
@@ -250,6 +253,7 @@ private fun InstalledCard(s: FrontEndState, u: UpdatesState, me: AppUpdates.Inst
             }
             if (subtitle != null) Text(subtitle, fontSize = 14.sp, fontWeight = FontWeight.Medium, color = colors.onBackground, maxLines = 2,
                 overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 6.dp))
+            if (personal != null) PersonalBaseLines(personal, catalog != null)
             if (publishedLine != null) Text(publishedLine, fontSize = 12.5.sp, color = colors.onSurfaceVariant, modifier = Modifier.padding(top = 4.dp))
             Text(meta, fontSize = 12.5.sp, color = colors.onSurfaceVariant, modifier = Modifier.padding(top = if (publishedLine != null) 0.dp else 4.dp))
         }
@@ -294,6 +298,32 @@ private fun CheckRow(u: UpdatesState, ua: UpdatesActions) {
             fontSize = 12.5.sp, color = colors.onSurfaceVariant, maxLines = 1,
         )
     }
+}
+
+@Composable
+private fun PersonalBaseLines(base: AppUpdates.PersonalBase, catalogLoaded: Boolean) {
+    val colors = MaterialTheme.colorScheme
+    val pal = LocalPalette.current
+    val at = base.release?.let { it.publishedAt.takeIf { t -> t > 0 } ?: it.committedAt }?.takeIf { it > 0 }
+    val based = if (at != null) stringResource(
+        R.string.upd_personal_base,
+        android.text.format.DateUtils.formatDateTime(
+            LocalContext.current, at,
+            android.text.format.DateUtils.FORMAT_SHOW_DATE or android.text.format.DateUtils.FORMAT_ABBREV_MONTH,
+        ),
+    ) else stringResource(R.string.upd_personal_base_commit, base.commit.take(7))
+    Text(based, fontSize = 12.5.sp, color = colors.onSurfaceVariant, modifier = Modifier.padding(top = 4.dp))
+    val (state, tint) = when {
+        !catalogLoaded -> null to colors.onSurfaceVariant
+        base.behind == 0 -> stringResource(R.string.upd_personal_latest) to pal.good
+        base.behind > 0 -> pluralStringResource(R.plurals.upd_personal_behind, base.behind, base.behind) to AttentionAmber
+        else -> stringResource(R.string.upd_personal_older) to AttentionAmber
+    }
+    if (state != null) Text(state, fontSize = 12.5.sp, fontWeight = FontWeight.Medium, color = tint)
+    if (base.branches.isNotEmpty()) Text(
+        stringResource(R.string.upd_personal_adds, base.branches.joinToString(", ")),
+        fontSize = 12.5.sp, color = colors.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis,
+    )
 }
 
 @Composable

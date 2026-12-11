@@ -201,6 +201,23 @@ object AppUpdates {
         return matching.singleOrNull() ?: -1
     }
 
+    /**
+     * The Preview a personal build was made from: [behind] counts newer Previews, or is -1 when the
+     * base is not among the listed Previews or the catalog has not loaded.
+     */
+    class PersonalBase(val commit: String, val release: Release?, val behind: Int, val branches: List<String>)
+
+    fun personalBase(
+        catalog: Catalog?,
+        base: String = BuildConfig.PERSONAL_BASE,
+        branches: String = BuildConfig.PERSONAL_BRANCHES,
+    ): PersonalBase? {
+        if (base.isEmpty()) return null
+        val builds = catalog?.previewBuilds.orEmpty()
+        val index = builds.indexOfFirst { it.commit.equals(base, ignoreCase = true) }
+        return PersonalBase(base, builds.getOrNull(index), index, branches.split(' ').filter { it.isNotBlank() })
+    }
+
     /** How many Preview builds landed on main after this test build was made. */
     fun previewsSince(catalog: Catalog, test: Release): Int =
         catalog.previews.count {
