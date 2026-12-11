@@ -317,7 +317,7 @@ private fun PersonalBaseLines(base: AppUpdates.PersonalBase, catalogLoaded: Bool
         !catalogLoaded -> null to colors.onSurfaceVariant
         base.behind == 0 -> stringResource(R.string.upd_personal_latest) to pal.good
         base.behind > 0 -> pluralStringResource(R.plurals.upd_personal_behind, base.behind, base.behind) to AttentionAmber
-        else -> stringResource(R.string.upd_personal_older) to AttentionAmber
+        else -> stringResource(R.string.upd_personal_not_listed) to colors.onSurfaceVariant
     }
     if (state != null) Text(state, fontSize = 12.5.sp, fontWeight = FontWeight.Medium, color = tint)
     if (base.branches.isNotEmpty()) Text(
