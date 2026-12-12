@@ -433,4 +433,23 @@ class AppUpdatesTest {
         val parsed = AppUpdates.readPublishedCatalog(publishedCatalog(), "com.droiddeck.launcher", 1L)
         assertEquals(listOf("main-deadbee"), parsed.previewBuilds.map { it.tag })
     }
+
+    @Test
+    fun personalBaseCountsNewerPreviews() {
+        val newest = "1".repeat(40)
+        val base = "2".repeat(40)
+        val previews = AppUpdates.Catalog(
+            stable = null, preview = release(newest), tests = emptyList(), checkedAt = 0L,
+            previews = listOf(release(newest), release("3".repeat(40)), release(base)),
+        )
+
+        val behind = AppUpdates.personalBase(previews, base, "gpp-pauses-zero-copy  personal-build-info")!!
+        assertEquals(2, behind.behind)
+        assertEquals(base, behind.release?.commit)
+        assertEquals(listOf("gpp-pauses-zero-copy", "personal-build-info"), behind.branches)
+        assertEquals(0, AppUpdates.personalBase(previews, newest.uppercase(), "")!!.behind)
+        assertEquals(-1, AppUpdates.personalBase(previews, "4".repeat(40), "")!!.behind)
+        assertEquals(-1, AppUpdates.personalBase(null, base, "")!!.behind)
+        assertNull(AppUpdates.personalBase(previews, "", "gpp-pauses-zero-copy"))
+    }
 }

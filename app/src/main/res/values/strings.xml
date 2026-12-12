@@ -1243,6 +1243,12 @@
     <string name="upd_lab_on_pr">On the PR #%1$d test build</string>
     <string name="upd_lab_on_version">On DroidDeck %1$s</string>
     <string name="upd_droiddeck_version">DroidDeck %1$s</string>
+    <string name="upd_kind_personal">Personal build</string>
+    <string name="upd_personal_base">Based on the Preview from %1$s</string>
+    <string name="upd_personal_base_commit">Based on Preview %1$s</string>
+    <string name="upd_personal_latest">Up to date with the latest Preview</string>
+    <string name="upd_personal_not_listed">Base Preview not in the update list</string>
+    <string name="upd_personal_adds">Adds %1$s</string>
     <string name="upd_built_ago">built %1$s</string>
     <string name="upd_published_on">Published %1$s · %2$s</string>
     <string name="upd_check_now">Check now</string>
@@ -1520,6 +1526,10 @@
     <plurals name="upd_tests_count">
         <item quantity="one">%1$d to try</item>
         <item quantity="other">%1$d to try</item>
+    </plurals>
+    <plurals name="upd_personal_behind">
+        <item quantity="one">%1$d Preview behind the latest</item>
+        <item quantity="other">%1$d Previews behind the latest</item>
     </plurals>
     <plurals name="upd_preview_behind">
         <item quantity="one">Changes since your build · %1$d build behind</item>
