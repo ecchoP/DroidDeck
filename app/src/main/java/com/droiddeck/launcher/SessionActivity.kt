@@ -7096,7 +7096,9 @@ class SessionActivity : ComponentActivity(), SurfaceHolder.Callback, com.droidde
      *  keeps play free of the black frame or hitch each switch off the game's layer can cost. */
     private fun updateSystemFrcProbe() {
         // The NPU engines must be off first: they and the phone's interpolation share one DSP.
-        val npuFree = com.droiddeck.launcher.session.UpscaleComponent.setNpuBlocked(this, WaylandCompositor.systemFrcRunning() ||
+        // isStarted first: without a running compositor nothing interpolates, and the native library may not be loaded.
+        val frcRunning = com.droiddeck.launcher.wayland.CompositorHost.isStarted && WaylandCompositor.systemFrcRunning()
+        val npuFree = com.droiddeck.launcher.session.UpscaleComponent.setNpuBlocked(this, frcRunning ||
             SessionPrefs.systemFrcSupported && SessionPrefs.systemFrcProbe(this, SessionState.mode))
         if (!com.droiddeck.launcher.wayland.CompositorHost.isStarted) return
         // The launcher can change the setting while this activity stays resumed beside it.
