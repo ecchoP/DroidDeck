@@ -1,0 +1,44 @@
+diff --git a/src/steamcompmgr.cpp b/src/steamcompmgr.cpp
+index f5b744b..be05be5 100644
+--- a/src/steamcompmgr.cpp
++++ b/src/steamcompmgr.cpp
+@@ -7219,6 +7219,12 @@ init_runtime_info()
+ 	update_runtime_info();
+ }
+ 
++static FILE *droiddeck_limiter_log()
++{
++	static FILE *f = []() -> FILE * { const char *p = getenv( "DROIDDECK_LIMITER_LOG" ); FILE *l = p ? fopen( p, "w" ) : nullptr; if ( l ) setvbuf( l, nullptr, _IOLBF, 0 ); return l; }();
++	return f;
++}
++
+ static uint64_t limiter_latch_target( uint64_t ulPreviousTarget, uint64_t ulLatched, uint64_t ulLimitedCycle, uint64_t ulRefreshCycle )
+ {
+ 	const uint64_t ulTarget = ulPreviousTarget + ulLimitedCycle;
+@@ -7252,6 +7258,7 @@ steamcompmgr_flush_frame_done( steamcompmgr_win_t *w )
+ 
+ 		w->limiter_latch_target_time = limiter_latch_target( w->limiter_latch_target_time, w->last_commit_first_latch_time,
+ 			g_SteamCompMgrLimitedAppRefreshCycle, g_SteamCompMgrAppRefreshCycle );
++		if ( droiddeck_limiter_log() ) fprintf( droiddeck_limiter_log(), "F %lu %lu %lu\n", (unsigned long)w->last_commit_first_latch_time, (unsigned long)w->limiter_latch_target_time, (unsigned long)g_SteamCompMgrLimitedAppRefreshCycle );
+ 
+ 		// Acknowledge commit once.
+ 		wlserver_lock();
+@@ -7329,7 +7336,9 @@ static bool steamcompmgr_should_vblank_window( steamcompmgr_win_t *w, uint64_t v
+ static void
+ steamcompmgr_latch_frame_done( steamcompmgr_win_t *w, uint64_t vblank_idx, uint64_t now )
+ {
+-	if ( steamcompmgr_should_vblank_window( w, vblank_idx, now ) )
++	bool bUnlock = steamcompmgr_should_vblank_window( w, vblank_idx, now );
++	if ( droiddeck_limiter_log() && w->limiter_latch_target_time ) fprintf( droiddeck_limiter_log(), "V %lu %d %d %d\n", (unsigned long)now, bUnlock, w->unlockedForFrameCallback, w->receivedDoneCommit );
++	if ( bUnlock )
+ 	{
+ 		w->unlockedForFrameCallback = true;
+ 	}
+@@ -8521,6 +8530,7 @@ bool handle_done_commit( steamcompmgr_win_t *w, xwayland_ctx_t *ctx, uint64_t co
+ 		if ( j > 0 )
+ 			w->commit_queue.erase( w->commit_queue.begin(), w->commit_queue.begin() + j );
+ 		w->receivedDoneCommit = true;
++		if ( droiddeck_limiter_log() && w->limiter_latch_target_time ) fprintf( droiddeck_limiter_log(), "D %lu\n", (unsigned long)get_time_in_nanos() );
+ 		return true;
+ 	}
+ 
