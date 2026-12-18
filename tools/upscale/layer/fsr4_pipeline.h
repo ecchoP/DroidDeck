@@ -46,6 +46,7 @@ typedef struct WlVkDispatch {
     PFN_vkGetPhysicalDeviceMemoryProperties    GetPhysicalDeviceMemoryProperties;
     PFN_vkGetPhysicalDeviceFormatProperties    GetPhysicalDeviceFormatProperties;
     PFN_vkGetPhysicalDeviceQueueFamilyProperties GetPhysicalDeviceQueueFamilyProperties;
+    PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR GetPhysicalDeviceSurfaceCapabilitiesKHR;
 
     // Device-level dispatch
     PFN_vkGetDeviceProcAddr                    GetDeviceProcAddr;

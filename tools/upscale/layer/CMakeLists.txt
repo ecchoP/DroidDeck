@@ -12,6 +12,7 @@ add_library(VkLayer_droiddeck_upscale SHARED
     fsr3_gpu.c
     sgsr2_gpu.c
     fsr4_qnn.c
+    anf_fg.c
     upscale_prep_jni.c
 )
 

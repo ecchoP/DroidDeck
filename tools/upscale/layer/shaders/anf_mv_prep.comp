@@ -1,0 +1,33 @@
+#version 450
+// ANF frame generation pass: convert the game's motion vectors to FG size (the tracked swapchain
+// extent) and to the unit the ANF SDK expects. Runs in the game's command buffer at doorbell time.
+// Source MV is render-res unless the frame carries WLFSR4_FLAG_DISPLAY_RES_MV (then it is already
+// display-res and maps 1:1). See DROIDDECK_ANF_MV_UNIT / DROIDDECK_ANF_MV_SIGN / DROIDDECK_ANF_MV_FLIPY.
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform sampler2D u_mv;             // game motion vectors (NEAREST)
+layout(set = 0, binding = 1, rg16f)   writeonly uniform image2D u_out;
+
+layout(push_constant) uniform PC {
+    vec4  src;      // src_w, src_h, fg_w, fg_h (pixels)
+    vec4  base;     // subrect_x, subrect_y, mv_scale_x, mv_scale_y (scale 0 means 1, resolved on the CPU)
+    vec4  mode;     // sign (+-1), flip_y (0/1), uv_unit (1 = 0..1 texture space, 0 = FG pixels), pad
+} pc;
+
+void main() {
+    ivec2 dst = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 fg  = ivec2(pc.src.zw);
+    if (dst.x >= fg.x || dst.y >= fg.y) return;
+
+    vec2 src_f = (vec2(dst) + 0.5) * (pc.src.xy / pc.src.zw);
+    ivec2 src_sz = ivec2(pc.src.xy);
+    ivec2 src = clamp(ivec2(src_f), ivec2(0), src_sz - 1) + ivec2(pc.base.xy);
+    src = clamp(src, ivec2(0), textureSize(u_mv, 0) - 1);
+
+    vec2 mv = texelFetch(u_mv, src, 0).xy;
+    mv *= pc.base.zw;
+    if (pc.mode.y != 0.0) mv.y = -mv.y;
+    mv *= pc.mode.x;
+    mv = (pc.mode.z != 0.0) ? (mv / pc.src.xy) : (mv * (pc.src.zw / pc.src.xy));
+    imageStore(u_out, dst, vec4(mv, 0.0, 0.0));
+}
