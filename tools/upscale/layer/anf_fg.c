@@ -22,6 +22,7 @@
 
 #ifndef DD_UPSCALE_NO_ANDROID
 
+#include <ctype.h>
 #include <dlfcn.h>
 #include <pthread.h>
 #include <stdint.h>
@@ -210,11 +211,59 @@ static int anf_mv_flip_y(void) {
     return anf_env_on("DROIDDECK_ANF_MV_FLIPY");
 }
 
+// Wine's desktop helpers (explorer.exe, conhost.exe, ...) create a Vulkan instance too; frame
+// generation must only load in the game process.
+static int anf_proc_is_wine_helper(void) {
+    static int cached = -1;
+    if (cached >= 0) return cached;
+    cached = 0;
+    FILE *f = fopen("/proc/self/cmdline", "rb");
+    if (!f) return cached;
+    char buf[4097];
+    size_t n = fread(buf, 1, 4096, f);
+    fclose(f);
+    for (size_t i = 0; i < n; i++) {
+        if (buf[i] == '\0') buf[i] = ' ';
+    }
+    buf[n] = '\0';
+    static const char *const helpers[] = {
+        "explorer.exe", "conhost.exe", "services.exe", "winedevice.exe",
+        "plugplay.exe", "rpcss.exe", "svchost.exe", "steam.exe",
+        "steamwebhelper", "wineboot.exe", "start.exe", "cmd.exe",
+    };
+    for (size_t h = 0; h < sizeof helpers / sizeof helpers[0]; h++) {
+        const char *needle = helpers[h];
+        size_t nl = strlen(needle);
+        int path_only = strcmp(needle, "steam.exe") == 0;
+        for (const char *p = buf; *p; p++) {
+            size_t i = 0;
+            while (i < nl && p[i] && tolower((unsigned char)p[i]) == tolower((unsigned char)needle[i])) i++;
+            if (i != nl) continue;
+            if (path_only && p != buf && p[-1] != '\\' && p[-1] != '/' && p[-1] != ' ') continue;
+            cached = 1;
+            return cached;
+        }
+    }
+    return cached;
+}
+
 // DROIDDECK_ANF_FG=1, or the layer's usual DROIDDECK_UPSCALE_/WINLATOR_FSR4_ prefixing.
 static int anf_env_enabled(void) {
-    if (anf_env_on("DROIDDECK_ANF_FG")) return 1;
-    const char *v = dd_upscale_env("ANF_FG");
-    return v && v[0] == '1' && !v[1];
+    int on = anf_env_on("DROIDDECK_ANF_FG");
+    if (!on) {
+        const char *v = dd_upscale_env("ANF_FG");
+        on = v && v[0] == '1' && !v[1];
+    }
+    if (!on) return 0;
+    if (anf_proc_is_wine_helper()) {
+        static int logged;
+        if (!logged) {
+            logged = 1;
+            AF_LOGI("frame generation skipped in Wine helper process");
+        }
+        return 0;
+    }
+    return 1;
 }
 
 // Bionic's "(default)" linker namespace refuses a library whose directory is not on its
