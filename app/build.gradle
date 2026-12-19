@@ -217,6 +217,7 @@ android {
             }
         }
         release {
+            debuggable true  // personal CI build: keep run-as for the test tools (never in a feature branch)
             minifyEnabled false
             signingConfig signingConfigs.testkey
         }
