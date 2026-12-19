@@ -31,6 +31,7 @@
 
 #include "fsr4_seam_proto.h"
 #include "fsr4_pipeline.h"
+#include "anf_fg.h"
 
 #ifndef VK_KHR_compute_shader_derivatives
 typedef VkPhysicalDeviceComputeShaderDerivativesFeaturesNV VkPhysicalDeviceComputeShaderDerivativesFeaturesKHR;
@@ -307,6 +308,8 @@ typedef struct {
     PFN_vkQueueSubmit QueueSubmit;
     PFN_vkQueueSubmit2 QueueSubmit2;
     PFN_vkQueueSubmit2KHR QueueSubmit2KHR;
+    PFN_vkCreateSwapchainKHR CreateSwapchainKHR;
+    PFN_vkDestroySwapchainKHR DestroySwapchainKHR;
     PFN_vkCreateFence CreateFence;
     PFN_vkDestroyFence DestroyFence;
     PFN_vkWaitForFences WaitForFences;
@@ -324,6 +327,7 @@ typedef struct {
 
     WlVkDispatch disp;
     WlFsr4Pipeline *pipe;
+    AnfFg *anfg;
     int has_supported_npu;
     int64_t last_present_ns;
     XessTimer xess_timer;
@@ -1503,6 +1507,8 @@ static VkResult VKAPI_CALL hook_vkCreateDevice(VkPhysicalDevice pd,
     int can_deriv_nv = !can_deriv && avail && ext_in_list(avail, avail_n, "VK_NV_compute_shader_derivatives");
     int can_8bit   = avail && ext_in_list(avail, avail_n, "VK_KHR_8bit_storage");
     int can_16bit  = avail && ext_in_list(avail, avail_n, "VK_KHR_16bit_storage");
+    // ANF frame generation (DROIDDECK_ANF_FG=1) needs the fd import/export extensions on the device.
+    int can_anf_fg = wl_anf_fg_want_fd_exts(avail, avail_n);
 
     VkPhysicalDeviceComputeShaderDerivativesFeaturesKHR q_deriv = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COMPUTE_SHADER_DERIVATIVES_FEATURES_KHR
@@ -1576,6 +1582,8 @@ static VkResult VKAPI_CALL hook_vkCreateDevice(VkPhysicalDevice pd,
             ((can_deriv_nv && want_deriv) ? "VK_NV_compute_shader_derivatives" : NULL),
         (can_8bit && want_8bit) ? "VK_KHR_8bit_storage" : NULL,
         (can_16bit && want_16bit) ? "VK_KHR_16bit_storage" : NULL,
+        can_anf_fg ? "VK_KHR_external_memory_fd" : NULL,
+        can_anf_fg ? "VK_KHR_external_semaphore_fd" : NULL,
     };
     for (size_t i = 0; i < sizeof(inject) / sizeof(inject[0]); i++) {
         if (inject[i] && !name_in_array(exts, ext_n, inject[i])) exts[ext_n++] = inject[i];
@@ -1789,6 +1797,8 @@ static VkResult VKAPI_CALL hook_vkCreateDevice(VkPhysicalDevice pd,
     LOAD_DEV(QueueSubmit);
     LOAD_DEV(QueueSubmit2);
     LOAD_DEV(QueueSubmit2KHR);
+    LOAD_DEV(CreateSwapchainKHR);
+    LOAD_DEV(DestroySwapchainKHR);
     LOAD_DEV(CreateFence);
     LOAD_DEV(DestroyFence);
     LOAD_DEV(WaitForFences);
@@ -1832,6 +1842,9 @@ static VkResult VKAPI_CALL hook_vkCreateDevice(VkPhysicalDevice pd,
         v->GetPhysicalDeviceMemoryProperties = ic->GetPhysicalDeviceMemoryProperties;
         v->GetPhysicalDeviceFormatProperties = ic->GetPhysicalDeviceFormatProperties;
         v->GetPhysicalDeviceQueueFamilyProperties = ic->GetPhysicalDeviceQueueFamilyProperties;
+        v->GetPhysicalDeviceSurfaceCapabilitiesKHR =
+            (PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR)ic->next_gipa(ic->instance,
+                                                                        "vkGetPhysicalDeviceSurfaceCapabilitiesKHR");
         if (ic->GetPhysicalDeviceProperties2) {
             VkPhysicalDeviceSubgroupSizeControlProperties sgp = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES };
             VkPhysicalDeviceProperties2 p2 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &sgp};
@@ -1895,8 +1908,33 @@ static VkResult VKAPI_CALL hook_vkCreateDevice(VkPhysicalDevice pd,
     d->has_supported_npu = detect_supported_npu(g_real_gpu_name);
     xess_timer_init(&d->xess_timer, v);
 
+    // ANF frame generation takes the first GRAPHICS queue family the game created a queue in.
+    if (wl_anf_fg_enabled()) {
+        uint32_t qf = v->graphics_qf;
+        for (uint32_t i = 0; i < pCreateInfo->queueCreateInfoCount; i++) {
+            uint32_t fam = pCreateInfo->pQueueCreateInfos[i].queueFamilyIndex;
+            if (!pCreateInfo->pQueueCreateInfos[i].queueCount) continue;
+            uint32_t qfc = 0;
+            if (ic && ic->GetPhysicalDeviceQueueFamilyProperties) {
+                ic->GetPhysicalDeviceQueueFamilyProperties(pd, &qfc, NULL);
+                if (fam < qfc && qfc <= 16u) {
+                    VkQueueFamilyProperties qfp[16];
+                    ic->GetPhysicalDeviceQueueFamilyProperties(pd, &qfc, qfp);
+                    if (!(qfp[fam].queueFlags & VK_QUEUE_GRAPHICS_BIT)) continue;
+                }
+            }
+            qf = fam;
+            break;
+        }
+        PFN_vkGetDeviceQueue get_q = (PFN_vkGetDeviceQueue)next_gdpa(*pDevice, "vkGetDeviceQueue");
+        VkQueue q = VK_NULL_HANDLE;
+        if (get_q) get_q(*pDevice, qf, 0, &q);
+        d->anfg = q ? wl_anf_fg_device_created(v, q, qf) : NULL;
+    }
+
     if (!register_device(d)) {
         xess_timer_destroy(&d->xess_timer, &d->disp);
+        wl_anf_fg_device_destroy(d->anfg);
         if (d->pipe) wl_fsr4_pipe_destroy(d->pipe);
         wl_retire_destroy(d->retire);
         pthread_mutex_destroy(&d->pacer.mu);
@@ -2034,6 +2072,7 @@ static void VKAPI_CALL hook_vkDestroyDevice(VkDevice device, const VkAllocationC
     pthread_mutex_unlock(&g_mu);
     if (d) {
         if (!d->pacer_only) {
+            wl_anf_fg_device_destroy(d->anfg);
             // Deferred releases may point into engine state, so they run before the engines are torn down.
             if (d->retire && d->disp.DeviceWaitIdle) d->disp.DeviceWaitIdle(device);
             wl_retire_flush(d->retire);
@@ -2223,6 +2262,7 @@ static void VKAPI_CALL hook_vkDestroyImage(VkDevice device, VkImage image, const
     DevCtx *d = find_dev_locked(device);
     PFN_vkDestroyImage down = d ? d->DestroyImage : NULL;
     WlFsr4Pipeline *pipe = d ? d->pipe : NULL;
+    AnfFg *anfg = d ? d->anfg : NULL;
     if (d) {
         for (uint32_t i = 0; i < d->img_count; i++) {
             if (d->imgs[i].img == image) {
@@ -2234,6 +2274,7 @@ static void VKAPI_CALL hook_vkDestroyImage(VkDevice device, VkImage image, const
     pthread_mutex_unlock(&g_mu);
     // Without g_mu: a dispatch holds the pipeline lock and then takes g_mu.
     if (pipe) wl_fsr4_pipe_forget_image(pipe, image);
+    if (anfg) wl_anf_fg_forget_image(anfg, image);
     if (down) down(device, image, pAllocator);
 }
 
@@ -2408,6 +2449,8 @@ static void VKAPI_CALL hook_vkCmdUpdateBuffer(VkCommandBuffer cb, VkBuffer dstBu
         WlFsrDispatchResult dres;
         memset(&dres, 0, sizeof dres);
         int rc = wl_fsr4_pipe_dispatch(d->pipe, cb, &frame, &dcfg, &dres);
+        // ANF frame generation captures depth and motion vectors into the same command buffer.
+        if (rc >= 1 && d->anfg) wl_anf_fg_capture(d->anfg, cb, &frame);
         uint64_t ack_val = seq & WLFSR4_ACK_SEQ_MASK;
         if (rc >= 1) ack_val |= WLFSR4_ACK_WORK_BIT;
         if (rc == 2 && dres.npu_used) ack_val |= WLFSR4_ACK_NPU_ACTIVE_BIT;
@@ -2552,6 +2595,33 @@ static PFN_vkVoidFunction retire_hook(const char *pName) {
     return NULL;
 }
 
+// ---- ANF frame generation swapchain hooks (only reachable when DROIDDECK_ANF_FG=1) ----
+static VkResult VKAPI_CALL hook_vkCreateSwapchainKHR(VkDevice device, const VkSwapchainCreateInfoKHR *pCreateInfo,
+                                                     const VkAllocationCallbacks *pAllocator,
+                                                     VkSwapchainKHR *pSwapchain) {
+    DevCtx *d = find_dev_nolock(device);
+    if (!d) return VK_ERROR_INITIALIZATION_FAILED;
+    PFN_vkCreateSwapchainKHR down_fn = d->CreateSwapchainKHR;
+    if (!down_fn) down_fn = (PFN_vkCreateSwapchainKHR)d->next_gdpa(device, "vkCreateSwapchainKHR");
+    if (!down_fn) return VK_ERROR_INITIALIZATION_FAILED;
+    VkSwapchainCreateInfoKHR mod;
+    const VkSwapchainCreateInfoKHR *ci = pCreateInfo;
+    if (d->anfg && wl_anf_fg_swapchain_mod(d->anfg, pCreateInfo, &mod)) ci = &mod;
+    VkResult r = down_fn(device, ci, pAllocator, pSwapchain);
+    if (r == VK_SUCCESS && d->anfg && ci == &mod) wl_anf_fg_swapchain_created(d->anfg, *pSwapchain, ci);
+    return r;
+}
+
+static void VKAPI_CALL hook_vkDestroySwapchainKHR(VkDevice device, VkSwapchainKHR swapchain,
+                                                  const VkAllocationCallbacks *pAllocator) {
+    DevCtx *d = find_dev_nolock(device);
+    if (!d) return;
+    if (d->anfg) wl_anf_fg_swapchain_destroy(d->anfg, swapchain);
+    PFN_vkDestroySwapchainKHR down_fn = d->DestroySwapchainKHR;
+    if (!down_fn) down_fn = (PFN_vkDestroySwapchainKHR)d->next_gdpa(device, "vkDestroySwapchainKHR");
+    if (down_fn) down_fn(device, swapchain, pAllocator);
+}
+
 // ---- Reflex-style Low-Latency Early FPS Pacer ----
 // Presents the completed frame immediately (zero added display delay), then:
 //  1) Caps the GPU queue to max 1 frame in flight via lightweight completion fences
@@ -2565,8 +2635,11 @@ static VkResult VKAPI_CALL hook_vkQueuePresentKHR(VkQueue queue, const VkPresent
     pthread_mutex_unlock(&g_mu);
     if (!down) return VK_ERROR_DEVICE_LOST;
 
-    // 1. Hand the completed frame to the display immediately.
-    VkResult res = down(queue, pPresentInfo);
+    // 1. Hand the completed frame to the display immediately. With ANF frame generation a generated
+    //    frame is presented first and this returns the real present's result.
+    VkResult res;
+    if (!wl_anf_fg_present(d ? d->anfg : NULL, queue, pPresentInfo, down, &res))
+        res = down(queue, pPresentInfo);
 
     // 2. Heartbeat so XServerDisplayActivity hands off FPS limiting from X11 to this layer.
     touch_pacer_heartbeat();
@@ -2744,6 +2817,16 @@ LAYER_EXPORT PFN_vkVoidFunction VKAPI_CALL vkGetDeviceProcAddr(VkDevice device, 
         if (!strcmp(pName, "vkCreateImage")) return (PFN_vkVoidFunction)hook_vkCreateImage;
         if (!strcmp(pName, "vkDestroyImage")) return (PFN_vkVoidFunction)hook_vkDestroyImage;
         if (!strcmp(pName, "vkCmdUpdateBuffer")) return (PFN_vkVoidFunction)hook_vkCmdUpdateBuffer;
+        // ANF frame generation: only where the device actually runs it (anfg != NULL); other devices,
+        // pacer-only among them, see the normal down-chain lookup below.
+        if (!strcmp(pName, "vkCreateSwapchainKHR")) {
+            DevCtx *d = find_dev_nolock(device);
+            if (d && d->anfg) return (PFN_vkVoidFunction)hook_vkCreateSwapchainKHR;
+        }
+        if (!strcmp(pName, "vkDestroySwapchainKHR")) {
+            DevCtx *d = find_dev_nolock(device);
+            if (d && d->anfg) return (PFN_vkVoidFunction)hook_vkDestroySwapchainKHR;
+        }
         PFN_vkVoidFunction rh = retire_hook(pName);
         if (rh) {
             // vkQueueSubmit2(KHR) is hooked only where the next layer has it, so the game sees the same availability.
@@ -2804,6 +2887,10 @@ LAYER_EXPORT PFN_vkVoidFunction VKAPI_CALL vkGetInstanceProcAddr(VkInstance inst
         if (!strcmp(pName, "vkCreateImage")) return (PFN_vkVoidFunction)hook_vkCreateImage;
         if (!strcmp(pName, "vkDestroyImage")) return (PFN_vkVoidFunction)hook_vkDestroyImage;
         if (!strcmp(pName, "vkCmdUpdateBuffer")) return (PFN_vkVoidFunction)hook_vkCmdUpdateBuffer;
+        if (wl_anf_fg_enabled()) {
+            if (!strcmp(pName, "vkCreateSwapchainKHR")) return (PFN_vkVoidFunction)hook_vkCreateSwapchainKHR;
+            if (!strcmp(pName, "vkDestroySwapchainKHR")) return (PFN_vkVoidFunction)hook_vkDestroySwapchainKHR;
+        }
         PFN_vkVoidFunction rh = retire_hook(pName);
         if (rh) {
             pthread_mutex_lock(&g_mu);
