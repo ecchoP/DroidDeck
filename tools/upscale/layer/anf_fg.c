@@ -213,13 +213,14 @@ static int anf_mv_flip_y(void) {
 
 // Wine's desktop helpers (explorer.exe, conhost.exe, ...) create a Vulkan instance too; frame
 // generation must only load in the game process.
+static char g_anf_cmdline[4097];  // NULs as spaces, for the log
 static int anf_proc_is_wine_helper(void) {
     static int cached = -1;
     if (cached >= 0) return cached;
     cached = 0;
     FILE *f = fopen("/proc/self/cmdline", "rb");
     if (!f) return cached;
-    char buf[4097];
+    char *buf = g_anf_cmdline;
     size_t n = fread(buf, 1, 4096, f);
     fclose(f);
     for (size_t i = 0; i < n; i++) {
@@ -259,7 +260,7 @@ static int anf_env_enabled(void) {
         static int logged;
         if (!logged) {
             logged = 1;
-            AF_LOGI("frame generation skipped in Wine helper process");
+            AF_LOGI("frame generation skipped in Wine helper process %.200s", g_anf_cmdline);
         }
         return 0;
     }
@@ -369,7 +370,7 @@ static int anf_load(void) {
     }
     g_state = 1;
     pthread_mutex_unlock(&g_load_mu);
-    AF_LOGI("frame generation enabled (%s)", path);
+    AF_LOGI("frame generation enabled (%s) in %.200s", path, g_anf_cmdline);
     return 1;
 }
 
