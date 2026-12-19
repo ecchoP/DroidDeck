@@ -25,6 +25,7 @@
 #include <dlfcn.h>
 #include <pthread.h>
 #include <stdint.h>
+#include <unistd.h>
 
 // The vendored ANF headers are C++-flavoured (enum bases, bare tag names). These C11 typedefs name
 // the same types; every enum has a : uint32_t / : AnfFlags base, so the uintN_t aliases match the ABI.
@@ -216,6 +217,60 @@ static int anf_env_enabled(void) {
     return v && v[0] == '1' && !v[1];
 }
 
+// Bionic's "(default)" linker namespace refuses a library whose directory is not on its
+// ld_library_paths, so libanf.so cannot reach /vendor/lib64/libOpenCL.so until that directory is added.
+static void anf_allow_vendor_opencl(void) {
+    static int done;
+    if (done) return;
+    done = 1;
+    static const char *const dirs[] = { "/vendor/lib64", "/system/vendor/lib64" };
+    char probe[320];
+    const char *dir = NULL;
+    for (size_t i = 0; i < sizeof dirs / sizeof dirs[0]; i++) {
+        snprintf(probe, sizeof probe, "%s/libOpenCL.so", dirs[i]);
+        if (access(probe, R_OK) == 0) {
+            dir = dirs[i];
+            break;
+        }
+    }
+    if (!dir) {
+        AF_LOGW("vendor OpenCL: no readable libOpenCL.so under /vendor/lib64 or /system/vendor/lib64; skipped");
+        return;
+    }
+    void (*update)(const char *) =
+        (void (*)(const char *))dlsym(RTLD_DEFAULT, "android_update_LD_LIBRARY_PATH");
+    if (!update) {
+        void *h = dlopen("libdl_android.so", RTLD_NOW | RTLD_LOCAL);
+        if (!h) h = dlopen("/system/lib64/libdl_android.so", RTLD_NOW | RTLD_LOCAL);
+        if (h) update = (void (*)(const char *))dlsym(h, "android_update_LD_LIBRARY_PATH");
+    }
+    if (!update) {
+        AF_LOGW("vendor OpenCL: android_update_LD_LIBRARY_PATH not found; skipped");
+        return;
+    }
+    const char *cur = getenv("LD_LIBRARY_PATH");
+    if (cur && *cur) {
+        for (const char *p = cur; p && *p;) {
+            const char *sep = strchr(p, ':');
+            size_t len = sep ? (size_t)(sep - p) : strlen(p);
+            if (len == strlen(dir) && !strncmp(p, dir, len)) {
+                AF_LOGI("vendor OpenCL reachable: %s already on the linker path", dir);
+                return;
+            }
+            p = sep ? sep + 1 : NULL;
+        }
+    }
+    char next[4096];
+    int n = snprintf(next, sizeof next, "%s%s%s", (cur && *cur) ? cur : "", (cur && *cur) ? ":" : "", dir);
+    if (n < 0 || (size_t)n >= sizeof next) {
+        AF_LOGW("vendor OpenCL: linker path too long; skipped appending %s", dir);
+        return;
+    }
+    update(next);
+    setenv("LD_LIBRARY_PATH", next, 1);
+    AF_LOGI("vendor OpenCL reachable: appended %s to the linker path", dir);
+}
+
 static int anf_load(void) {
     pthread_mutex_lock(&g_load_mu);
     if (g_state == 1 || g_state == 2) {
@@ -240,6 +295,7 @@ static int anf_load(void) {
         }
         snprintf(path, sizeof path, "%s/anf/libanf.so", dir);
     }
+    anf_allow_vendor_opencl();
     g_lib = dlopen(path, RTLD_NOW | RTLD_LOCAL);
     if (!g_lib) {
         pthread_mutex_unlock(&g_load_mu);
